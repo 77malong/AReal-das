@@ -1,0 +1,81 @@
+# Reconstructed from OCI image history entries 85-100 (zero-based).
+# Uses the verified common SGLang parent. The B075 steps predate the separately built B075 tag.
+# The builder needs access to the HTTP registry and internal resources.
+FROM 42.228.13.241:5000/hcu/base_env/sglang@sha256:8cc107ba94f9eb723c74ecf935d1318d41d1c775597f7d604c0f3527da1be594
+
+RUN dpkg --purge shca-tools-ofed shca-tools 2>/dev/null || true; \
+    dpkg -l | grep -qi "^ii.*shca" && echo "WARNING: 仍残留 shca 包, 请检查:" && dpkg -l | grep -i shca || true;     apt-get update -y && \
+    apt remove -y rdmacm-utils || true && \
+    apt remove -y ibacm || true && \
+    apt remove -y perftest || true && \
+    apt remove -y ibverbs-utils || true && \
+    apt remove -y ucx || true && \
+    apt remove -y libibverbs-dev || true && \
+    apt remove -y libibmad-dev || true && \
+    apt remove -y libibumad-dev || true && \
+    apt remove -y librdmacm1 || true && \
+    apt remove -y infiniband-diags || true && \
+    apt remove -y opensm || true && \
+    apt remove -y rdma-core || true && \
+    apt remove -y libibmad5 || true && \
+    apt remove -y libibumad3 || true && \
+    apt remove -y ibverbs-providers || true && \
+    apt remove -y libibverbs1 || true && \
+    apt install -y libmosquitto1 unzip || true &&     apt-get clean && \
+    rm -rf /var/lib/apt/lists/* &&     wget -q http://10.16.1.201:8000/pkg/shca/others/20260706/shca-tools_2.500.4.B075-Ubuntu22.04_amd64.deb && \
+    dpkg -i shca-tools_2.500.4.B075-Ubuntu22.04_amd64.deb && \
+    rm -rf shca-tools*.deb
+
+RUN cd /tmp &&     wget -q http://10.16.1.201:8000/pkg/shca/others/20260706/ucx-TL-17bit-lid-v1.20.1-shca-ucx.tar.bz2 &&     tar -jxvf ucx-TL-17bit-lid-v1.20.1-shca-ucx.tar.bz2 && \
+    cd ucx-TL-17bit-lid-v1.20.1-shca-ucx && \
+    cd shca-ucx/ &&     chmod +x autogen.sh &&     ./autogen.sh &&     ./configure --prefix=/opt/ucx --enable-examples --with-rocm=/opt/dtk/ --disable-logging --disable-debug --disable-assertions --disable-params-check --enable-mt --without-valgrind --without-dm --with-rc --with-ud --without-dc --without-mlx5 --without-ib-hw-tm --without-devx &&     make -j128 && make install && \
+    rm -rf /tmp/ucx*
+
+RUN cd /tmp &&     wget -q -O hwloc.tar.gz http://10.16.1.201:8000/pkg/openmpi/hwloc-2.12.1.tar.gz &&     mkdir hwloc-tmp &&     tar -xvf hwloc.tar.gz -C ./hwloc-tmp --strip-components 1 && \
+    cd hwloc-tmp &&     ./configure --prefix=/opt/hwloc &&     make -j64 && make install && \
+    rm -rf /tmp/hwloc* && \
+    cd /tmp &&     wget -q -O openmpi.tar.gz http://10.16.1.201:8000/pkg/openmpi/openmpi-5.0.3.tar.gz &&     mkdir openmpi-tmp &&     tar -xvf openmpi.tar.gz -C ./openmpi-tmp --strip-components 1 && \
+    cd openmpi-tmp &&     ./configure --prefix=/opt/mpi --with-ucx=/opt/ucx --without-hcoll --enable-mpi1-compatibility --with-libevent=internal --with-hwloc=internal --with-prrte=internal --with-pmix=internal --with-slurm --with-rocm=/opt/dtk/ --with-platform=./contrib/platform/mellanox/optimized &&     make -j64 && make install && \
+    rm -rf /tmp/openmpi*
+
+RUN cd /tmp &&     wget -q -O rccl-plugin.zip http://10.16.1.201:8000/pkg/shca/others/20260706/rccl-rdma-sharp-plugins-main.zip &&     unzip -q rccl-plugin.zip && \
+    cd rccl-rdma-sharp-plugins-main &&     chmod +x autogen.sh &&     ./autogen.sh &&     ./configure --prefix=/opt/rccl-rdma-sharp-plugins --with-hip=/opt/dtk/hip &&     make -j128 && make install && \
+    rm -rf /tmp/rccl-plugin* && \
+    cd /usr/local &&     wget -q http://10.16.1.201:8000/pkg/shca/others/20260706/built-in-508-topo-input-tj-default.xml
+
+RUN echo 'export MPI_ROOT=/opt/mpi' >> ~/.bashrc && \
+    echo 'export PATH=/opt/mpi/bin:$PATH' >> ~/.bashrc && \
+    echo 'export LD_LIBRARY_PATH=/opt/mpi/lib:$LD_LIBRARY_PATH' >> ~/.bashrc && \
+    echo 'export LD_LIBRARY_PATH=/opt/ucx/lib:$LD_LIBRARY_PATH' >> ~/.bashrc && \
+    echo 'export OMPI_MCA_btl_tcp_if_include=eno1' >> ~/.bashrc && \
+    echo 'export OMPI_MCA_pml=ucx' >> ~/.bashrc && \
+    echo 'export LD_LIBRARY_PATH=/opt/dtk/rccl/lib:$LD_LIBRARY_PATH' >> ~/.bashrc && \
+    echo 'export LD_LIBRARY_PATH=/opt/rccl-rdma-sharp-plugins/lib:$LD_LIBRARY_PATH' >> ~/.bashrc && \
+    echo 'export NCCL_TOPO_FILE=/usr/local/built-in-508-topo-input-tj-default.xml' >> ~/.bashrc
+
+RUN set -e; \
+    pkgs=""; \
+    if pip show deep-ep >/dev/null 2>&1; then pip uninstall -y deep-ep; pkgs="${pkgs} deep-ep-shca"; fi; \
+    if pip show mooncake-transfer-engine >/dev/null 2>&1; then pip uninstall -y mooncake-transfer-engine; pkgs="${pkgs} mooncake-transfer-engine-shca"; fi; \
+    if [ -z "${pkgs}" ]; then \
+    echo "base image 未装 deep-ep / mooncake-transfer-engine, 跳过 shca 版本安装"; \
+    else \
+    TORCH_VERSION="$(pip list --format=freeze | grep -i '^torch==' | cut -d= -f3 | cut -d+ -f1)";         [ -n "${TORCH_VERSION}" ] || { echo "ERROR: torch not found in base image"; exit 1; }; \
+    echo "base image torch version: ${TORCH_VERSION}; 安装:${pkgs}"; \
+    DTK_TOKEN="dtk$(cat /opt/dtk/.info/rocm_version | tr -d '.')"; \
+    echo "base image dtk token: ${DTK_TOKEN}"; \
+    pip install --no-cache-dir "torch==${TORCH_VERSION}" ${pkgs} -i "http://10.16.1.201:9929/nightly/${DTK_TOKEN}/+simple/" --trusted-host 10.16.1.201;     fi
+
+ENV MPI_ROOT=/opt/mpi
+ENV PATH=/opt/mpi/bin:/opt/dtk/bin:/opt/dtk/llvm/bin:/opt/dtk/hip/bin:/opt/dtk/hip/bin/hipify:/opt/hyhal/bin:/opt/dtk/opencl/bin:/opt/ucx/bin:/opt/mpi/bin:/opt/hwloc/bin/:/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENV LD_LIBRARY_PATH=/opt/mpi/lib:/opt/dtk/dcc/gcvm/lib:/opt/dtk/hip/lib:/opt/dtk/llvm/lib:/opt/dtk/lib:/opt/dtk/lib64:/opt/hyhal/lib:/opt/hyhal/lib64:/opt/dtk/dushmem/lib:/opt/dtk/opencl/lib:/opt/ucx/lib:/opt/mpi/lib:/opt/hwloc/lib:/usr/local/lib/:/usr/local/lib64/:
+ENV LD_LIBRARY_PATH=/opt/ucx/lib:/opt/mpi/lib:/opt/dtk/dcc/gcvm/lib:/opt/dtk/hip/lib:/opt/dtk/llvm/lib:/opt/dtk/lib:/opt/dtk/lib64:/opt/hyhal/lib:/opt/hyhal/lib64:/opt/dtk/dushmem/lib:/opt/dtk/opencl/lib:/opt/ucx/lib:/opt/mpi/lib:/opt/hwloc/lib:/usr/local/lib/:/usr/local/lib64/:
+ENV OMPI_MCA_btl_tcp_if_include=eno1
+ENV OMPI_MCA_pml=ucx
+ENV LD_LIBRARY_PATH=/opt/dtk/rccl/lib:/opt/ucx/lib:/opt/mpi/lib:/opt/dtk/dcc/gcvm/lib:/opt/dtk/hip/lib:/opt/dtk/llvm/lib:/opt/dtk/lib:/opt/dtk/lib64:/opt/hyhal/lib:/opt/hyhal/lib64:/opt/dtk/dushmem/lib:/opt/dtk/opencl/lib:/opt/ucx/lib:/opt/mpi/lib:/opt/hwloc/lib:/usr/local/lib/:/usr/local/lib64/:
+ENV LD_LIBRARY_PATH=/opt/rccl-rdma-sharp-plugins/lib:/opt/dtk/rccl/lib:/opt/ucx/lib:/opt/mpi/lib:/opt/dtk/dcc/gcvm/lib:/opt/dtk/hip/lib:/opt/dtk/llvm/lib:/opt/dtk/lib:/opt/dtk/lib64:/opt/hyhal/lib:/opt/hyhal/lib64:/opt/dtk/dushmem/lib:/opt/dtk/opencl/lib:/opt/ucx/lib:/opt/mpi/lib:/opt/hwloc/lib:/usr/local/lib/:/usr/local/lib64/:
+ENV NCCL_TOPO_FILE=/usr/local/built-in-508-topo-input-tj-default.xml
+
+RUN pip install --no-cache-dir --force-reinstall --no-deps \
+    https://pypi.sourcefind.cn/packages/customer/dtk2610/ca3/a62d120de2e0d/sglang-0.5.18%2Bdtk2610.torch2110.2611021716.g453edc.zhipu-cp312-cp312-linux_x86_64.whl \
+    https://pypi.sourcefind.cn/packages/customer/dtk2610/a85/aa86104c18200/sglang_kernel-0.4.6.post1%2Bdtk2610.torch2110.2611021716.g453edc.zhipu-cp39-abi3-linux_x86_64.whl

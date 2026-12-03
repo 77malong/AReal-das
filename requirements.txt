@@ -39,4 +39,3 @@ rich==14.2.0
 tabulate==0.10.0
 tenacity==9.1.4
 tqdm==4.70.0
-mbridge==0.15.1

@@ -20,18 +20,28 @@ docker build -t areal-das:v2.1.0-ubuntu22.04-dtk26.10-py3.12-torch2.13-20261125 
 `io.hygon.hcu.target` 记录构建目标。预编译 wheel 使用各自发布时的架构配置，需在目标卡上验证对应算子。 各构建目标可以复用 AICC、SGLang
 Python 包和运行依赖的 Docker 缓存。
 
-Dockerfile 在独立的 Python 环境里安装 Torch 2.13 和 HCU wheel，并从同一 SGLang-DAS 提交 构建 SGLang 和 HCU
-kernel。Triton 在 HCU 上进行即时编译时需要额外的 AICC LLVM，Dockerfile 通过 SHA-256 校验并安装 DTK 26.10 的
-clang-22 构建。安装包来源见
-[FlagOS 构建配置](https://github.com/flagos-ai/build-infra/blob/main/base/hygon-dtk26.10)。
+Dockerfile 在独立的 Python 环境里安装 Torch 2.13 和 HCU wheel，并从同一 SGLang-DAS 提交构建 SGLang 和 HCU
+kernel。SGLang 的构建工具和运行依赖使用 SourceFind 的 `open/pypi/+simple/` 索引，DTK wheel 使用固定的
+SourceFind 下载地址。公开的 DTK 26.10 SGLang wheel 使用 Torch 2.11，因此当前 Torch 2.13 镜像保留源码构建。
+
+镜像 PATH 默认优先使用 `/opt/areal-venv/bin`。Bash 在加载 DTK 环境后恢复这个顺序，确保交互式容器里的
+`python3` 及训练、推理子进程使用同一套 Python 依赖。SHCA 镜像继承 MLX 基础镜像的设置。
+
+Triton 在 HCU 上进行即时编译时使用 AICC LLVM。Dockerfile 从 `http://42.228.13.241:18000` 下载
+`hcu_llvm_installer.sh`，执行 `--major 2.0.0`，由脚本按构建时间戳选择该大版本最新的 Nightly。
+Dockerfile 检查 `/opt/dtk/hcu_llvm.info` 记录的完整版本是否对应 DTK 26.10，并运行 `clang-22 --version`。
+内网构建可传入 `--build-arg AICC_RESOURCE_SERVER_URL=http://10.16.1.201:8000`，同一地址用于下载安装脚本和安装包。
+需要确保重新查询 Nightly 时，用 `docker build --no-cache` 构建 MLX 基础镜像，然后用它构建 SHCA 镜像。
 
 构建时为 SGLang 的 RoPE kernel 声明 512 线程的上限，与固定源码中的启动参数一致。 在 BW1000 上使用 `fa3` 时，示例 YAML 通过
 `page_size: 64` 满足 FlashAttention 的 KV 缓存页大小要求。
 
-Megatron 在导入时读取 NVRx 的版本，Dockerfile 从固定提交构建 NVRx，并关闭依赖 CUDA CUPTI 的性能分析扩展。 镜像中的
-`mbridge` 兼容固定版本 Megatron 的模型类型枚举，也能从 Transformers 的 `rope_parameters` 读取 Qwen3 的
-`rope_theta`。 Megatron 的 GatedDeltaNet 使用 `flash-linear-attention[rocm]==0.5.1` 提供的
-Triton kernel。 安装 FLA 时沿用已固定的 HCU Torch 和 Triton 依赖。
+Megatron 在导入时读取 NVRx 的版本。Dockerfile 安装 SourceFind Nightly 中固定 SHA-256 的海光 NVRx 0.7.0 wheel，对应 DTK 26.10、Torch 2.13 和 Python 3.12。
+镜像也从同一索引安装海光 `hip-dsa` 0.1.0 和 `causal-conv1d` 1.5.4 wheel。AReaL 训练默认使用挂载仓库中的 Megatron-Bridge-das，
+HCU 包入口在加载原始 AReaL 模块时应用桥接适配。显式使用 `bridge_type: mbridge` 的配置可使用镜像中从 GitHub 固定提交构建的
+`mbridge`，该提交已适配当前 Megatron 枚举和 Transformers 的 RoPE 配置。
+Megatron 的 GatedDeltaNet 使用 `flash-linear-attention[rocm]==0.5.1` 提供的 Triton kernel。
+FLA 和 `fla-core` 的 wheel 均通过固定的 SourceFind URL 和 SHA-256 安装，沿用已固定的 HCU Torch 和 Triton 依赖。
 
 AReaL v2 数据代理和数学训练工作流分别需要 LiteLLM 和 Agents SDK。镜像沿用已发布 AReal-das 镜像的 LiteLLM
 `1.103.0`、OpenAI SDK `2.33.0` 和 Agents SDK `0.14.8`。 Geometry3K 示例用 `pylatexenc==2.11`

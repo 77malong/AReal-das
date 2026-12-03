@@ -1,0 +1,62 @@
+diff --git a/areal/api/cli_args.py b/areal/api/cli_args.py
+index ce2dca90ea5a0b00484630ef5979c07fb391851d..9f4962096cf45ca4de614ddc806158a1ec4e36eb 100644
+--- a/areal/api/cli_args.py
++++ b/areal/api/cli_args.py
+@@ -1069,6 +1069,15 @@ class MegatronEngineConfig:
+         },
+     )
+ 
++    attention_backend: str | None = field(
++        default=None,
++        metadata={
++            "help": "Megatron-Bridge attention backend shared by training and "
++            "logprob recomputation. None keeps the provider default.",
++            "choices": ["auto", "unfused"],
++        },
++    )
++
+     use_mbridge_save: bool = field(
+         default=False,
+         metadata={
+@@ -1105,6 +1114,16 @@ class MegatronEngineConfig:
+     )
+ 
+     def __post_init__(self) -> None:
++        if self.attention_backend is not None:
++            if self.bridge_type != "megatron-bridge":
++                raise ValueError(
++                    "Megatron attention_backend requires bridge_type='megatron-bridge'."
++                )
++            if self.attention_backend not in ("auto", "unfused"):
++                raise ValueError(
++                    "Megatron attention_backend must be 'auto' or 'unfused', got "
++                    f"{self.attention_backend!r}."
++                )
+         if self.lm_head_loss_chunk_size < 0:
+             raise ValueError(
+                 "lm_head_loss_chunk_size must be non-negative, got "
+diff --git a/areal/models/mcore/registry.py b/areal/models/mcore/registry.py
+index 80a12d6a9cae4c5a8caba70c95ac0af20256da28..8a4df28b58a34ac18dd88624558946832f061eec 100644
+--- a/areal/models/mcore/registry.py
++++ b/areal/models/mcore/registry.py
+@@ -12,6 +12,7 @@ from megatron.core.distributed import DistributedDataParallel as DDP
+ from megatron.core.distributed import DistributedDataParallelConfig as MCoreDDPConfig
+ from megatron.core.models.gpt.gpt_model import GPTModel
+ from megatron.core.transformer import TransformerConfig
++from megatron.core.transformer.enums import AttnBackend
+ from transformers import AutoConfig, PretrainedConfig
+ 
+ from areal.api.cli_args import MegatronEngineConfig
+@@ -497,6 +498,12 @@ def make_mcore_model(
+         if mcore_config.use_deterministic_algorithms:
+             set_deterministic_algorithms(provider, prebuild=True)
+ 
++        if mcore_config.attention_backend is not None:
++            provider.attention_backend = AttnBackend[mcore_config.attention_backend]
++            logger.info(
++                "Megatron-Bridge attention backend set to %s",
++                provider.attention_backend.name,
++            )
+         provider.finalize()
+ 
+         ddp_config = MCoreDDPConfig(**dataclasses.asdict(mcore_config.ddp))

@@ -51,7 +51,7 @@ training:
     mb_spec:
       max_tokens_per_mb: 10240
     megatron:
-      bridge_type: mbridge
+      bridge_type: megatron-bridge
     optimizer:
       lr: 1.7e-05
     path: "<模型目录>"

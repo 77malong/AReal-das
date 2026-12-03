@@ -1,0 +1,87 @@
+# Reconstructed from OCI image history entries 61-84 (zero-based).
+# ARG defaults are the recorded build values. Build commands require internal resources.
+FROM harbor.sourcefind.cn:5443/hcu/admin/base/dtk@sha256:5be259fdc0c16043c311f5f6dfbaad18d436e1a1374e6312a4286a62b12dc4e8
+
+ENV ROCM_PATH=/opt/dtk
+
+RUN echo "source /opt/dtk/env.sh" >> ~/.bashrc && \
+    echo 'export LD_LIBRARY_PATH=/usr/local/lib/python3.10/dist-packages/amdsmi:$LD_LIBRARY_PATH' >> ~/.bashrc
+
+SHELL ["/bin/bash", "-c"]
+ARG PYPI_URL=http://10.16.1.201:9929
+ARG RESOURCE_SERVER_URL=http://10.16.1.201:8000
+ARG PIP_MIRROR_URL=https://mirrors.cloud.tencent.com/pypi/simple/
+ARG PIP_MIRROR_HOST=mirrors.cloud.tencent.com
+ARG IMAGE_TAG=10.16.1.152:5000/hcu/base_env/sglang:0.5.18-ubuntu22.04-dtk2610-py3.12-20261102-1700
+ENV IMAGE_TAG=${IMAGE_TAG}
+
+RUN wget -q "${RESOURCE_SERVER_URL}/Jenkins/CI_scripts/das-install.sh" -O /usr/local/bin/das-install &&     chmod +x /usr/local/bin/das-install
+
+RUN TRUSTED_HOST="${PYPI_URL#*://}" && TRUSTED_HOST="${TRUSTED_HOST%%/*}" && \
+    DTK_TOKEN="${DTK_VERSION%%-*}" &&     mkdir -p ~/.pip &&     printf '%s\n'     '[global]'     "index-url = ${PYPI_URL}/nightly/${DTK_TOKEN}/+simple/"     "trusted-host = ${TRUSTED_HOST}"     > ~/.pip/pip.conf && \
+    pip install --ignore-installed --no-cache-dir blinker
+
+ARG AICC_MAJOR=2.0.0
+
+RUN wget -q "${RESOURCE_SERVER_URL}/ai_cc/Nightly/hcu_llvm_installer.sh" -O /tmp/hcu_llvm_installer.sh &&     chmod +x /tmp/hcu_llvm_installer.sh &&     bash /tmp/hcu_llvm_installer.sh --major "${AICC_MAJOR}" && \
+    rm -f /tmp/hcu_llvm_installer.sh
+
+ARG BLAS_CUT_VERSION=26.10
+ARG BLAS_OS=ubuntu20.04
+
+RUN wget -q "${RESOURCE_SERVER_URL}/Jenkins/CI_scripts/dtk_blas_cut_installer.sh" -O /tmp/dtk_blas_cut_installer.sh &&     chmod +x /tmp/dtk_blas_cut_installer.sh &&     bash /tmp/dtk_blas_cut_installer.sh --version "${BLAS_CUT_VERSION}" --os "${BLAS_OS}" && \
+    rm -f /tmp/dtk_blas_cut_installer.sh
+
+ARG TORCH_VERSION=2.11.0
+
+RUN TORCH_TAG="torch${TORCH_VERSION//./}" \
+    && pip install --no-cache-dir ninja wheel setuptools \
+    && pip install --no-cache-dir ray[data,train,tune,serve] -i "${PIP_MIRROR_URL}" --trusted-host "${PIP_MIRROR_HOST}" \
+    && pip install --no-cache-dir amdsmi==1.0.0+630c16a6.dirty \
+    && pip install --no-cache-dir cupy \
+    && pip install --no-cache-dir apache-tvm-ffi==0.1.11 -i "${PIP_MIRROR_URL}" --trusted-host "${PIP_MIRROR_HOST}" \
+    && das-install vllm==0.25.1 ${TORCH_TAG} \
+    && das-install vllm-hcu==0.25.1 ${TORCH_TAG} \
+    && pip cache purge
+
+RUN TORCH_TAG="torch${TORCH_VERSION//./}" \
+    && pip install --no-cache-dir torch==${TORCH_VERSION} torchvision torchaudio \
+    && das-install flash_attn ${TORCH_TAG} \
+    && das-install lightop ${TORCH_TAG} \
+    && das-install lmslim ${TORCH_TAG} \
+    && das-install deepgemm ${TORCH_TAG} \
+    && das-install aiter ${TORCH_TAG} \
+    && pip install --no-cache-dir mooncake_transfer_engine \
+    && das-install deep_ep ${TORCH_TAG} \
+    && das-install tilelang ${TORCH_TAG} \
+    && das-install boltops ${TORCH_TAG} \
+    && das-install causal_conv1d==1.5.4 ${TORCH_TAG} \
+    && das-install flash_mla ${TORCH_TAG} \
+    && das-install flash_kda ${TORCH_TAG} \
+    && das-install fastsafetensors ${TORCH_TAG} \
+    && das-install triton ${TORCH_TAG} \
+    && das-install nixl ${TORCH_TAG} \
+    && pip install --no-cache-dir numpy==2.1.0 \
+    && pip cache purge
+
+ARG SGLANG_VERSION=0.5.18
+
+RUN TORCH_TAG="torch${TORCH_VERSION//./}" \
+    && pip uninstall -y starlette fastapi prometheus-fastapi-instrumentator \
+    && pip install --no-cache-dir "fastapi==0.115.12" "starlette==0.46.2" "prometheus-fastapi-instrumentator==7.1.0" \
+    && pip install --no-cache-dir nvidia-cutlass-dsl==4.4.2 -i "${PIP_MIRROR_URL}" --trusted-host "${PIP_MIRROR_HOST}" \
+    && das-install "sglang[diffusion]==${SGLANG_VERSION}" ${TORCH_TAG} \
+    && das-install sglang-router ${TORCH_TAG} \
+    && pip install --no-cache-dir numpy==2.1.0 \
+    && pip install --no-cache-dir setuptools==79.0.1 \
+    && pip install --no-cache-dir ai-dynamo==1.4.1 \
+    && pip install --no-cache-dir ai-dynamo-runtime==1.4.1
+
+RUN rm -rf ~/.pip/pip.conf
+
+ARG BUILD_TIME=20261102-1700
+
+RUN cd /tmp &&     wget -q "${RESOURCE_SERVER_URL}/pkg/slant.flf" -O /tmp/slant.flf &&     { figlet -f slant -d /tmp -w 80 sglang; \
+    echo "dtk    : ${DTK_VERSION}"; \
+    echo "built  : ${BUILD_TIME:-$(date +%Y%m%d-%H%M)}"; } > /etc/image.info && \
+    rm -f /tmp/slant.flf

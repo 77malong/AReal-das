@@ -70,6 +70,54 @@ CPU 卸载使用 Megatron 的混合设备优化器，CPU AdamW 状态为 FP32，
 DDP 梯度缓冲，同步结束后重新分配并清零。此设置不备份梯度，适用于同步后下一轮会重新计算梯度的训练流程；DTE
 路径沿用其已有的缓冲管理。默认不启用，具体模型仍需验证同步及后续训练。
 
+## L20 固定 rollout 的注意力后端对照
+
+官方 AReaL v2.1.0 基准为 [areal-project/AReaL `ecc8b0e4dfb4e3965f67121a5c87866a07c390ae`](https://github.com/areal-project/AReaL/commit/ecc8b0e4dfb4e3965f67121a5c87866a07c390ae)。L20 回放使用 Megatron Core `4b4acac9a1d28ea6829c8d4f566d75698a21249d` 和 Megatron Bridge `51885cf132b2814188b6855c25a8588254274c2a`。
+
+在本项目根目录执行以下命令，从已初始化的官方子模块导出基准和实验源码。将需要运行的源码目录只读挂载到 L20 容器的 `/AReaL`。
+
+```bash
+set -euo pipefail
+base_commit=ecc8b0e4dfb4e3965f67121a5c87866a07c390ae
+patch_file="$PWD/hcu_areal/third_party/areal/megatron-attention-backend.patch"
+run_sources=$(mktemp -d)
+mkdir "$run_sources/official" "$run_sources/unfused"
+git -C 3rdparty/AReaL archive "$base_commit" | tar -x -C "$run_sources/official"
+cp -a "$run_sources/official/." "$run_sources/unfused/"
+GIT_CEILING_DIRECTORIES="$run_sources" git -C "$run_sources/unfused" apply --check "$patch_file"
+GIT_CEILING_DIRECTORIES="$run_sources" git -C "$run_sources/unfused" apply "$patch_file"
+grep -n 'provider.attention_backend = AttnBackend' "$run_sources/unfused/areal/models/mcore/registry.py"
+```
+
+在实验回放 YAML 的现有 `actor.megatron` 下加入以下设置。
+
+```yaml
+actor:
+  megatron:
+    bridge_type: megatron-bridge
+    attention_backend: unfused
+```
+
+`attention_backend` 省略或为 `null` 时沿用 provider 的默认值。显式值 `auto` 和 `unfused` 适用于 `megatron-bridge`。
+`unfused` 在模型创建前设置 Megatron provider，使训练前向和 `prox_logp` 重算都使用 TE 的 Unfused Attention。
+启动各 rank 时清除继承的 `NVTE_FLASH_ATTN`、`NVTE_FUSED_ATTN` 和 `NVTE_UNFUSED_ATTN`，由 Megatron 初始化这些变量。
+
+官方基准使用原始 `--config`，实验使用添加该设置的 `--config`。两次都向 `--capture-config` 传原始采集配置，使用同一模型、fixture 和镜像。用 `--steps 1 --trace-first-step` 核对两条前向实际选中的算子、`train_logp` 与 `prox_logp` 的差异，以及它们与 rollout logp 的差异。
+
+### 2026-11-30 回放结果
+
+在 `nv-pro5000` 的 4 张 L20 上，使用镜像 `sha256:eddbecb5d6936b1015b8d9c3d732b3056cc8d3b0139140068c8ab69f8f6a07a0`，重新跑了官方 `auto` 首步和补丁版 50 步。补丁版成功更新 50/50 步，处理 446,094 个有效 token。逐步 batch 哈希及有效 token 数均与历史 L20 官方 50 步基准一致。
+
+| 运行 | 训练前向 | `prox_logp` 重算 | 首步 train 与 prox 平均绝对差 | 首步 prox 与 rollout 平均绝对差 | 首步 actor loss |
+| --- | --- | --- | ---: | ---: | ---: |
+| L20 官方 `auto` | `UnfusedDotProductAttention` | `FusedAttention` | 1.03140979 | 0.00856951 | 0.27597344 |
+| L20 补丁 `unfused` | `UnfusedDotProductAttention` | `UnfusedDotProductAttention` | 0 | 1.03148288 | -0.02215643 |
+| 11 月 26 日 HCU BW1000 探针 | FlashAttention 2.8.4 | FlashAttention 2.8.4 | 0.00044935 | 0.00835816 | 0.00003492 |
+
+L20 两次首步的 5,664 个有效 token 上，`train_logp` 逐元素相同。补丁版 50 步的 `mean(abs(actor_loss))` 为 `0.01610760`，历史官方 `auto` 50 步为 `0.16955366`，11 月 26 日 HCU 的两轮为 `0.00037543` 和 `0.00034579`。HCU 后端来自 `bw67` 的 TE 调试日志，训练与重算各有 30 次后端选择，均选中海光版 `2.8.4+dtk2610.torch2130.2610211904.g0f1a5a`。11 月 30 日三镜像对照没有采集逐次后端选择。
+
+L20 原始日志、逐步指标和 `comparison.json` 位于 `nv-pro5000:/public2/home/malong01/AReal-das-fixed-rollout/logs/qwen35-l20-attention-patch-20261130.XFP4C9/`。
+
 ## 验证
 
 ```bash

@@ -1,0 +1,84 @@
+ARG MLX_IMAGE=areal-das:mlx
+FROM ${MLX_IMAGE}
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG SHCA_RESOURCE_SERVER=http://42.228.13.241:18000
+ARG MAX_JOBS=8
+
+RUN set -eu; \
+    work_dir="$(mktemp -d)"; \
+    trap 'rm -rf "$work_dir"' EXIT; \
+    cd "$work_dir"; \
+    shca_resources="${SHCA_RESOURCE_SERVER%/}/pkg/shca/others/20260706"; \
+    curl --fail --location --retry 5 "$shca_resources/shca-tools_2.500.4.B075-Ubuntu22.04_amd64.deb" -o shca-tools.deb; \
+    curl --fail --location --retry 5 "$shca_resources/ucx-TL-17bit-lid-v1.20.1-shca-ucx.tar.bz2" -o ucx.tar.bz2; \
+    curl --fail --location --retry 5 "${SHCA_RESOURCE_SERVER%/}/pkg/openmpi/openmpi-5.0.3.tar.gz" -o openmpi.tar.gz; \
+    curl --fail --location --retry 5 "$shca_resources/rccl-rdma-sharp-plugins-main.zip" -o rccl-plugin.zip; \
+    curl --fail --location --retry 5 "$shca_resources/built-in-508-topo-input-tj-default.xml" -o built-in-508-topo-input-tj-default.xml; \
+    printf '%s\n' \
+        'e4268f1beb557efcb0b66a1b11c097a6269087ffa3e6f6ef4924d205622333f3  shca-tools.deb' \
+        '50cee1e784237939b69e2bc3960268465506bb413fe2a17153c48f0da6ec27ca  ucx.tar.bz2' \
+        '3e12160dd1d6f5cd8897bbab63a05fb9223a1e20a1726db23607aac25dc1aa19  openmpi.tar.gz' \
+        '5d92970705be589c65f97d5a17a83ecfb47dceeff5dfe458d24786d7be4fd890  rccl-plugin.zip' \
+        '5a10dbdec6e762ceb18861e98a556422e197a3351cf2d17df3246415fb4236ef  built-in-508-topo-input-tj-default.xml' \
+        | sha256sum -c -; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    old_rdma_packages=(); \
+    for package in shca-tools-ofed shca-tools rdmacm-utils ibacm perftest ibverbs-utils ucx \
+        libibverbs-dev libibmad-dev libibumad-dev librdmacm1 infiniband-diags opensm rdma-core \
+        libibmad5 libibumad3 ibverbs-providers libibverbs1; do \
+        if [ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" = installed ]; then \
+            old_rdma_packages+=("$package"); \
+        fi; \
+    done; \
+    if [ "${#old_rdma_packages[@]}" -gt 0 ]; then \
+        apt-get purge -y "${old_rdma_packages[@]}"; \
+    fi; \
+    apt-get install -y --no-install-recommends autoconf automake libtool libtool-bin unzip ./shca-tools.deb; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*; \
+    rm -rf /opt/ucx /opt/mpi; \
+    tar -xjf ucx.tar.bz2; \
+    (cd ucx-TL-17bit-lid-v1.20.1-shca-ucx/shca-ucx && \
+        bash ./autogen.sh && \
+        ./configure --prefix=/opt/ucx --enable-examples --with-rocm=/opt/dtk/ \
+            --disable-logging --disable-debug --disable-assertions --disable-params-check \
+            --enable-mt --without-valgrind --without-dm --with-rc --with-ud --without-dc \
+            --without-mlx5 --without-ib-hw-tm --without-devx && \
+        make -j"$MAX_JOBS" && make install); \
+    tar -xzf openmpi.tar.gz; \
+    (cd openmpi-5.0.3 && \
+        ./configure --prefix=/opt/mpi --with-ucx=/opt/ucx --without-hcoll \
+            --enable-mpi1-compatibility --with-libevent=internal --with-hwloc=internal \
+            --with-prrte=internal --with-pmix=internal --with-slurm --with-rocm=/opt/dtk/ \
+            --with-platform=./contrib/platform/mellanox/optimized && \
+        make -j"$MAX_JOBS" && make install); \
+    unzip -q rccl-plugin.zip; \
+    (cd rccl-rdma-sharp-plugins-main && \
+        bash ./autogen.sh && \
+        ./configure --prefix=/opt/rccl-rdma-sharp-plugins --with-hip=/opt/dtk/hip && \
+        make -j"$MAX_JOBS" && make install); \
+    install -m 0644 built-in-508-topo-input-tj-default.xml /usr/local/; \
+    test -x /opt/ucx/bin/ucx_info; \
+    test -x /opt/mpi/bin/mpirun; \
+    test -f /opt/rccl-rdma-sharp-plugins/lib/librccl-net-shca.so
+
+# DeepEP uses the same source revision as the MLX wheel.
+RUN set -eu; \
+    constraints="$(mktemp)"; \
+    trap 'rm -f "$constraints"' EXIT; \
+    python -m pip list --format=freeze > "$constraints"; \
+    python -m pip uninstall -y deep-ep mooncake-transfer-engine; \
+    python -m pip install --no-cache-dir -c "$constraints" \
+        'deep-ep-shca @ https://pypi.sourcefind.cn/das_nightly/dtk2610/+f/818/3d5720937eda3/deep_ep_shca-1.1.1+dtk2610.torch2130.2611171746.g1be015-cp312-cp312-linux_x86_64.whl#sha256=8183d5720937eda3649a69426d2cee938be886f5a610f529c6427354d7dad52e' \
+        'mooncake-transfer-engine-shca @ https://pypi.sourcefind.cn/das_nightly/dtk2610/+f/275/6cdb113a1a4b3/mooncake_transfer_engine_shca-0.3.14+dtk2610.2611231648.g91e206-cp312-cp312-manylinux_2_35_x86_64.whl#sha256=2756cdb113a1a4b3c4b0a0716f52519a59bd351677a78e72d1b34d5a6ddd473b'
+
+# Set NCCL_TOPO_FILE at launch only for nodes that match the supplied 508 topology.
+ENV IB_TYPE=shca \
+    MPI_ROOT=/opt/mpi \
+    OMPI_MCA_pml=ucx \
+    NCCL_NET_PLUGIN=/opt/rccl-rdma-sharp-plugins/lib/librccl-net-shca.so \
+    LD_LIBRARY_PATH=/opt/rccl-rdma-sharp-plugins/lib:/opt/dtk/rccl/lib:/opt/ucx/lib:/opt/mpi/lib:$LD_LIBRARY_PATH
+
+LABEL io.hygon.hcu.network=shca-b075

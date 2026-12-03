@@ -6,6 +6,7 @@ FROM ${BASE_IMAGE}
 
 ARG SGLANG_REF=453edca64008bdaf162bb42dcebda14bd1b4927a
 ARG MAX_JOBS=8
+ARG SOURCEFIND_INDEX_URL=https://pypi.sourcefind.cn/open/pypi/+simple/
 
 ENV VIRTUAL_ENV=/opt/areal-venv \
     PATH=/opt/areal-venv/bin:$PATH \
@@ -18,7 +19,7 @@ WORKDIR /opt/areal-build
 RUN grep -qx '26.10' /opt/dtk/.info/version-dev \
     && command -v hipcc \
     && python3.12 -m venv "$VIRTUAL_ENV" \
-    && python -m pip install --no-cache-dir \
+    && python -m pip install --no-cache-dir --index-url "$SOURCEFIND_INDEX_URL" \
         build ninja setuptools setuptools-rust setuptools-scm wheel
 
 COPY docker/requirements-dtk2610-torch213.txt ./requirements-hcu.txt
@@ -30,19 +31,23 @@ ENV LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/opt/dtk/.hyhal/rocm_smi/lib
 COPY requirements.txt ./requirements.txt
 RUN python -m pip install --no-cache-dir --timeout 60 pip==26.2.1
 RUN sed '/^ninja==/d' constraints.txt > runtime-constraints.txt \
-    && python -m pip install --no-cache-dir --timeout 60 --resume-retries 5 -c runtime-constraints.txt -r requirements.txt \
+    && python -m pip install --no-cache-dir --timeout 60 --resume-retries 5 \
+        --index-url "$SOURCEFIND_INDEX_URL" -c runtime-constraints.txt -r requirements.txt \
         aiofiles anthropic apache-tvm-ffi==0.1.11 blobfile colorlog compressed-tensors==0.18.0 \
         diffusers distro easydict filelock gguf h5py interegular ipython json5 \
         lark 'llguidance>=1.7.6,<2' mathruler==0.1.0 'mistral-common>=1.11.5' \
         modelscope networkx ninja==1.11.1 numba==0.65.1 nvdlfw-inspect \
-        nvidia-ml-py nvidia-resiliency-ext openai==2.6.1 openai-harmony==0.0.4 \
+        nvidia-ml-py openai==2.6.1 openai-harmony==0.0.4 \
         outlines==0.1.11 partial-json-parser pillow prettytable py-spy pyarrow==25.0.1 pybind11 \
         pytest python-multipart pyzmq qwen-vl-utils redis scipy soundfile sympy \
         tiktoken timm tokenizers==0.22.2 watchfiles word2number xgrammar==0.2.1 \
-        xxhash zstandard
+        xxhash zstandard \
+        'nvidia-resiliency-ext @ https://pypi.sourcefind.cn/das_nightly/dtk2610/+f/de2/988fbef3c9027/nvidia_resiliency_ext-0.7.0+dtk2610.torch2130.2611241457.g887e2d-cp312-cp312-linux_x86_64.whl#sha256=de2988fbef3c90276fa68c143c3f5ae432e4fb6e3f3a94d0ad5b31b162deb8e7'
 
 RUN python -c 'from importlib.metadata import version; import torch; assert version("torch") == "2.13.0+dtk2610.2610261432.gefb4e1" and torch.version.hip'
 RUN python -c 'from datasets import Dataset; assert Dataset.from_dict({"value": [1]})[0]["value"] == 1'
+# Megatron reads the NVRx version at import time.
+RUN python -c 'import nvidia_resiliency_ext; print(nvidia_resiliency_ext.__version__)'
 
 RUN git init /opt/sglang-das \
     && git -C /opt/sglang-das fetch --depth=1 https://github.com/HYGON-AI/sglang-das.git "$SGLANG_REF" \
@@ -65,40 +70,39 @@ RUN short_ref="$(git rev-parse --short=7 HEAD)" \
 ENV LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/opt/dtk/.hyhal/lib
 
 # Vendor Triton uses AICC clang for JIT compilation on HCU.
-ARG AICC_PACKAGE_URL=https://resource.flagos.net/repository/flagos-filestore/hygon/dtk_llvm_aicc-2.0.0+dtk2610.2611032005.ge358cd-x86_64.run
-ARG AICC_PACKAGE_SHA256=2eca83675ce0c17a185628a54608c213c7e1954e5b660435e7b8ca42b0d6d11b
-RUN curl --fail --location --retry 5 --retry-delay 2 "$AICC_PACKAGE_URL" -o /tmp/aicc.run \
-    && echo "$AICC_PACKAGE_SHA256  /tmp/aicc.run" | sha256sum -c - \
-    && bash /tmp/aicc.run --dtk_dir /opt/dtk \
-    && /opt/dtk/aillvm/bin/clang-22 --version >/dev/null \
-    && rm /tmp/aicc.run
+ARG AICC_RESOURCE_SERVER_URL=http://42.228.13.241:18000
+RUN cd /tmp \
+    && curl --fail --location --retry 5 --retry-delay 2 \
+        "${AICC_RESOURCE_SERVER_URL%/}/ai_cc/Nightly/hcu_llvm_installer.sh" -o hcu_llvm_installer.sh \
+    && RESOURCE_SERVER_URL="$AICC_RESOURCE_SERVER_URL" \
+        bash hcu_llvm_installer.sh --major 2.0.0 --dtk-dir /opt/dtk \
+    && grep -E '[[:space:]]2\.0\.0\+dtk2610\.[^[:space:]]+$' /opt/dtk/hcu_llvm.info \
+    && /opt/dtk/aillvm/bin/clang-22 --version \
+    && rm hcu_llvm_installer.sh
 
-# Megatron reads NVRx's version at import time. Build it without the CUDA profiler.
-ARG NVRX_REF=300d9c03c967c101c227b203d5b89e59189bca68
-RUN STRAGGLER_DET_SKIP_CUPTI_EXT_BUILD=1 python -m pip install --no-cache-dir --no-deps \
-        "nvidia-resiliency-ext @ git+https://github.com/NVIDIA/nvidia-resiliency-ext.git@$NVRX_REF" \
-    && python -c 'import nvidia_resiliency_ext; print(nvidia_resiliency_ext.__version__)'
-
-# Keep mbridge compatible with the pinned Megatron and Transformers versions.
-RUN mbridge_core="$VIRTUAL_ENV/lib/python3.12/site-packages/mbridge/core" \
-    && sed -i 's/ModelType\.encoder_and_decoder/getattr(ModelType, "encoder_and_decoder", None)/g' "$mbridge_core/util.py" \
-    && sed -i 's/rotary_base=self\.hf_config\.rope_theta,/rotary_base=(getattr(self.hf_config, "rope_theta", None) or self.hf_config.rope_parameters["rope_theta"]),/' "$mbridge_core/llm_bridge.py"
+# This revision supports the current Megatron model enum and Transformers RoPE config.
+ARG MBRIDGE_REF=0c31cd3c2f96c29f01e7ce80891a1ed899b49fec
+RUN python -m pip install --no-cache-dir --no-deps --no-build-isolation \
+        "mbridge @ git+https://github.com/ISEEKYAN/mbridge.git@${MBRIDGE_REF}"
 
 # AReaL v2 uses LiteLLM in the data proxy and the Agents SDK in the math workflow.
 RUN python -m pip install --no-cache-dir --timeout 60 --resume-retries 5 \
+        --index-url "$SOURCEFIND_INDEX_URL" \
         litellm==1.103.0 openai==2.33.0 openai-agents==0.14.8 \
     && python -c 'from agents import Agent, Runner, SQLiteSession; import litellm.llms.anthropic.experimental_pass_through.adapters.transformation'
 
 # Megatron's GatedDeltaNet uses the Triton kernels from FLA.
 RUN python -m pip install --no-cache-dir --timeout 60 --resume-retries 5 \
-        -c /opt/areal-build/runtime-constraints.txt 'flash-linear-attention[rocm]==0.5.1' \
+        --index-url "$SOURCEFIND_INDEX_URL" -c /opt/areal-build/runtime-constraints.txt \
+        'flash-linear-attention[rocm] @ https://pypi.sourcefind.cn/open/pypi/+f/902/2862f0a238752/flash_linear_attention-0.5.1-py3-none-any.whl#sha256=9022862f0a238752372c81290694b8b2ed1cb2d13fc40d340ffeeb554d6bee5c' \
+        'fla-core @ https://pypi.sourcefind.cn/open/pypi/+f/021/50d34aa1e37f6/fla_core-0.5.1-py3-none-any.whl#sha256=02150d34aa1e37f6b8ed9b2feec5d29af93680573e5077ed981238179c11fb06' \
     && python -c 'from fla.ops.gated_delta_rule import chunk_gated_delta_rule'
 
 COPY docker/requirements-dtk2610-torch213-dsa.txt /opt/areal-build/requirements-dsa.txt
 # SGLang's HIP DSA indexer imports the TileLang activation quantizer.
 RUN python -m pip list --format=freeze > /opt/areal-build/dsa-constraints.txt \
     && python -m pip install --no-cache-dir --timeout 60 --resume-retries 5 \
-        -c /opt/areal-build/dsa-constraints.txt \
+        --index-url "$SOURCEFIND_INDEX_URL" -c /opt/areal-build/dsa-constraints.txt \
         -r /opt/areal-build/requirements-dsa.txt \
     && python -c 'import tilelang.language'
 
@@ -129,6 +133,15 @@ RUN case "$HCU_TARGET" in \
     && python -m pip install --no-cache-dir --no-deps dist/*.whl \
     && rm -rf build dist \
     && python -c 'from importlib.metadata import version; print({name: version(name) for name in ("torch", "sglang", "sglang-kernel", "awex")})'
+
+# Restore the virtualenv precedence after DTK's shell startup scripts.
+RUN printf '%s\n' \
+        'case "${PATH-}" in' \
+        '    /opt/areal-venv/bin|/opt/areal-venv/bin:*) ;;' \
+        '    *) export PATH="/opt/areal-venv/bin${PATH:+:$PATH}" ;;' \
+        'esac' > /etc/profile.d/zz-areal-venv.sh \
+    && printf '\n%s\n' '. /etc/profile.d/zz-areal-venv.sh' \
+        | tee -a /etc/bash.bashrc /root/.bashrc >/dev/null
 
 WORKDIR /workspace/AReal-das
 LABEL io.hygon.hcu.target=${HCU_TARGET}

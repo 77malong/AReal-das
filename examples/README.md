@@ -1,8 +1,7 @@
 # HCU 强化学习示例
 
 使用一份 YAML 指定 HCU 运行环境、日志、缓存、Ray 和 AReaL 训练配置。启动入口位于 `hcu_areal`，本目录保存 HCU
-示例配置，训练脚本和基础配置使用 `3rdparty/AReaL/examples/`；上游 AReaL 位于 `3rdparty/AReaL`，启动器只复制 HCU 的
-`__init__.py` 并链接其余上游文件，不修改子模块。
+示例配置，训练脚本和基础配置使用 `3rdparty/AReaL/examples/`。启动器缓存 HCU 包入口，桥接适配在加载 `3rdparty/AReaL` 源码时生效。
 
 首次使用可以从 [单机 Qwen3 GRPO 快速上手](../docs/quickstart.md) 开始，使用 Megatron + SGLang
 按步骤准备镜像和模型并运行两步训练。
