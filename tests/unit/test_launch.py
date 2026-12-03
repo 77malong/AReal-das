@@ -1,6 +1,9 @@
 import hashlib
+import os
 from pathlib import Path
+import subprocess
 import sys
+from textwrap import dedent
 from unittest.mock import Mock
 
 import pytest
@@ -19,7 +22,7 @@ def test_package_overlay_preserves_upstream(tmp_path, monkeypatch):
     source.mkdir(parents=True)
     original = b"# upstream\n"
     (source / "__init__.py").write_bytes(original)
-    (source / "module.py").write_text("value = 1\n")
+    (source / "module.py").write_bytes(b"value = 1\n")
     monkeypatch.setattr(
         launch, "_UPSTREAM_INIT_SHA256", hashlib.sha256(original).hexdigest()
     )
@@ -31,11 +34,193 @@ def test_package_overlay_preserves_upstream(tmp_path, monkeypatch):
     assert (overlay / "areal/__init__.py").read_bytes() == Path(
         launch.__file__
     ).with_name("patch_init.py").read_bytes()
-    assert (overlay / "areal/_upstream").resolve() == source.resolve()
+    assert (source / "module.py").read_text() == "value = 1\n"
+    stored_source = (overlay / ".hcu-areal-upstream").read_text(encoding="utf-8")
+    assert Path(stored_source) == source.resolve()
+    assert not (overlay / "_patched").exists()
+    assert not (overlay / "areal/module.py").exists()
     assert (
         launch.install_package_init(tmp_path, cache_dir=tmp_path / "cache", env={})
         == overlay
     )
+
+
+def test_bridge_overlay_defers_legacy_imports(tmp_path, monkeypatch):
+    source = tmp_path / "3rdparty/AReaL/areal"
+    legacy = tmp_path / "legacy"
+    modules = {
+        source / "__init__.py": "# upstream\n",
+        source / "version.py": '__version__ = "test"\n',
+        source / "infra.py": "def __getattr__(name):\n    return None\n",
+        source / "api/cli_args.py": """
+            from dataclasses import dataclass, field
+
+            @dataclass
+            class MegatronEngineConfig:
+                bridge_type: str = field(
+                    default="mbridge",
+                    metadata={"choices": ["mbridge", "megatron-bridge"]},
+                )
+        """,
+        source / "models/mcore/registry.py": """
+            from typing import Any
+
+            from mbridge.core.bridge import Bridge
+
+            def make_mcore_model(bridge: Bridge | Any | None = None):
+                return bridge
+        """,
+        source / "engine/megatron_engine.py": """
+            import mbridge
+            import areal.models.mcore.bailing_moe_bridge
+            from areal.models.mcore.hf_load import load_weights_from_hf_with_mbridge_fast
+            from areal.models.mcore.hf_save import (
+                save_critic_value_head,
+                save_weights_to_hf_with_mbridge_fast,
+            )
+            from areal.models.mcore.registry import make_mcore_model
+            from areal.models.tree_attn.module import (
+                build_tree_attn_kwargs,
+                patch_bridge_for_tree_training,
+            )
+
+            class MegatronEngine:
+                def __init__(self, config):
+                    self.mcore_config = config.megatron
+                    self.bridge_cls = getattr(self.mcore_config, "bridge_type", "mbridge")
+
+                def initialize(self, tree=False):
+                    with patch_bridge_for_tree_training(
+                        tree and self.bridge_cls == "mbridge"
+                    ):
+                        if self.bridge_cls == "mbridge":
+                            return mbridge.AutoBridge.from_pretrained()
+                        return make_mcore_model("megatron-bridge")
+
+                def load_hf_weights(self):
+                    return load_weights_from_hf_with_mbridge_fast()
+
+                def save_hf_weights(self):
+                    return save_weights_to_hf_with_mbridge_fast(), save_critic_value_head()
+        """,
+        source / "models/mcore/bailing_moe_bridge.py": "import mbridge\n",
+        source / "models/mcore/hf_load.py": """
+            from mbridge.core.bridge import Bridge
+
+            def load_weights_from_hf_with_mbridge_fast():
+                return "loaded"
+        """,
+        source / "models/mcore/hf_save.py": """
+            from mbridge.core.bridge import Bridge
+
+            def save_critic_value_head():
+                return "critic"
+
+            def save_weights_to_hf_with_mbridge_fast():
+                return "saved"
+        """,
+        source / "models/tree_attn/tree.py": """
+            def build_tree_attn_kwargs():
+                return {}
+        """,
+        source / "models/tree_attn/module.py": """
+            from .tree import build_tree_attn_kwargs
+
+            try:
+                from .module_megatron import patch_bridge_for_tree_training
+            except ImportError:
+                patch_bridge_for_tree_training = None
+        """,
+        source / "models/tree_attn/module_megatron.py": """
+            from contextlib import contextmanager
+            import mbridge
+
+            @contextmanager
+            def patch_bridge_for_tree_training(enable):
+                assert enable
+                mbridge.tree_active = True
+                try:
+                    yield
+                finally:
+                    mbridge.tree_active = False
+        """,
+        legacy / "mbridge/__init__.py": """
+            import sys
+
+            tree_active = False
+
+            class AutoBridge:
+                @classmethod
+                def from_pretrained(cls):
+                    assert "areal.models.mcore.bailing_moe_bridge" in sys.modules
+                    return "tree" if tree_active else "legacy"
+        """,
+        legacy / "mbridge/core/bridge.py": "class Bridge:\n    pass\n",
+    }
+    for path, content in modules.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(dedent(content), encoding="utf-8")
+    monkeypatch.setattr(
+        launch,
+        "_UPSTREAM_INIT_SHA256",
+        hashlib.sha256((source / "__init__.py").read_bytes()).hexdigest(),
+    )
+    overlay = launch.install_package_init(
+        tmp_path, cache_dir=tmp_path / "cache", env={}
+    )
+    script = """
+        import dataclasses
+        import importlib.util
+        from pathlib import Path
+        import sys
+        from types import SimpleNamespace
+
+        assert importlib.util.find_spec("mbridge") is None
+        from areal.api.cli_args import MegatronEngineConfig
+        from areal.engine import megatron_engine
+
+        assert Path(megatron_engine.__file__) == Path(sys.argv[1])
+        assert dataclasses.fields(MegatronEngineConfig)[0].default == "megatron-bridge"
+        default = MegatronEngineConfig()
+        assert default.bridge_type == "megatron-bridge"
+        engine = megatron_engine.MegatronEngine(SimpleNamespace(megatron=default))
+        assert engine.initialize() == "megatron-bridge"
+        fallback = megatron_engine.MegatronEngine(
+            SimpleNamespace(megatron=SimpleNamespace())
+        )
+        assert fallback.bridge_cls == "megatron-bridge"
+        assert "mbridge" not in sys.modules
+        assert "areal.models.mcore.hf_load" not in sys.modules
+        assert "areal.models.mcore.hf_save" not in sys.modules
+
+        sys.path.insert(0, sys.argv[2])
+        legacy = MegatronEngineConfig(bridge_type="mbridge")
+        engine = megatron_engine.MegatronEngine(SimpleNamespace(megatron=legacy))
+        assert engine.initialize() == "legacy"
+        assert engine.load_hf_weights() == "loaded"
+        assert engine.save_hf_weights() == ("saved", "critic")
+        assert engine.initialize(tree=True) == "tree"
+    """
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-S",
+            "-c",
+            dedent(script),
+            str((source / "engine/megatron_engine.py").resolve()),
+            str(legacy.resolve()),
+        ],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "HCU_AREAL_ENABLE": "0",
+            "PYTHONPATH": os.pathsep.join((str(overlay), str(launch.ROOT))),
+        },
+        check=True,
+    )
+    for path, content in modules.items():
+        assert path.read_text(encoding="utf-8") == dedent(content)
 
 
 def test_role_is_prepared_before_service_starts(monkeypatch):

@@ -5,12 +5,15 @@
 import os as _os
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 
-# A staged entry links to the upstream package without copying its files.
-# Resolve that link for imports so tools such as Hydra see the same real path
-# for a module's __file__ and its source code.
-_upstream_package = _os.path.join(_os.path.dirname(__file__), "_upstream")
-if _os.path.islink(_upstream_package):
-    __path__[:] = [_os.path.realpath(_upstream_package)]  # noqa: F821
+# Load the AReaL modules from their original checkout. Only this initializer
+# belongs to the HCU entry cache.
+_upstream = _os.path.join(_os.path.dirname(__file__), "..", ".hcu-areal-upstream")
+with open(_upstream, encoding="utf-8") as _reference:
+    __path__[:] = [_reference.read()]  # noqa: F821
+
+from hcu_areal.engine.bridge_imports import install as _install_bridge_imports  # noqa: E402
+
+_install_bridge_imports()
 
 _hcu_enabled = _os.environ.get("HCU_AREAL_ENABLE", "0").strip().lower() in {
     "1",

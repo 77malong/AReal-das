@@ -6,8 +6,8 @@
 ## 代码结构
 
 - `launch.py`：读取统一 YAML，准备设备环境，并显式启动训练脚本和服务进程。
-- `patch_init.py`：保留 AReaL v2.1.0 包入口的原有导出，并在启用 HCU 的 HIP 进程中激活公共补丁；启动器只复制这个
-  `areal/__init__.py`，其余上游内容通过链接访问。
+- `patch_init.py`：保留 AReaL v2.1.0 包入口的原有导出，并在启用 HCU 的 HIP 进程中激活公共补丁。
+- `engine/bridge_imports.py`：在加载 AReaL 的 Megatron 模块时设置桥接默认值，并按需导入旧桥接依赖。
 - `areal_adaptor.py`：集中登记补丁、模型开关和共享 AWEX 分派；各进程在自身入口只应用相关补丁。
 - `patch_utils.py`：补丁注册、应用和回滚。
 - `api/`、`infra/`、`engine/`、`models/`、`trainer/`、`workflow/`、`v2/`：按 AReaL 上游组件组织具体适配实现。
@@ -25,8 +25,9 @@ GLM5、DeepSeek、Qwen3.5 的标识。标识用于定位注册项，实际分派
 
 项目使用 `3rdparty/AReaL`、`3rdparty/Megatron-LM-das` 和 `3rdparty/Megatron-bridge-das`
 子模块；SGLang 由镜像提供。克隆后先运行 `git submodule update --init --recursive`。启动器在
-`runtime.cache_dir` 指定的目录下生成 AReaL 入口目录；未指定时使用 `AREAL_CACHE_DIR` 或系统临时目录。启动器只复制
-`__init__.py`，缓存入口中的一个符号链接指向上游包目录，其他模块从真实的上游路径导入，不修改子模块；源入口不符合官方 v2.1.0 时会报错。
+`runtime.cache_dir` 指定的目录下缓存 HCU 包入口和上游源码路径。未指定时使用 `AREAL_CACHE_DIR` 或系统临时目录。
+AReaL 模块从原始 checkout 加载。HCU 入口将默认桥接设为 Megatron-Bridge-das，并在旧桥接路径实际使用时才加载
+`mbridge`、模型注册和 HF 权重读写助手。显式设置 `bridge_type: mbridge` 时沿用旧桥接。
 
 启动器会把缓存入口和项目内 Megatron、Bridge 加入各进程的 Python 路径，同时保留镜像中的
 SGLang。多机运行时各节点需要使用相同的代码路径、镜像和缓存路径；对于已有 Ray 集群，缓存入口必须位于所有节点可访问的位置，或者先在每个节点执行

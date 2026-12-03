@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Extend official v2.1.0 SGLang structured configuration for HCU."""
+"""Adapt official v2.1.0 structured configuration for HCU."""
 
 from __future__ import annotations
 
 import dataclasses
 import functools
+import inspect
 import json
 import os
 
@@ -37,6 +38,30 @@ _FIELDS = {
     ),
     "page_size": (int | None, 64),
 }
+
+
+def set_megatron_bridge_default(config):
+    """Set the bridge default on the existing AReaL config class."""
+    field = config.__dataclass_fields__["bridge_type"]
+    constructor = config.__init__
+    arguments = inspect.getfullargspec(constructor)
+    default = "megatron-bridge"
+
+    if "bridge_type" in (arguments.kwonlydefaults or {}):
+        constructor.__kwdefaults__["bridge_type"] = default
+    else:
+        defaults = arguments.defaults or ()
+        defaulted_parameters = arguments.args[len(arguments.args) - len(defaults) :]
+        if "bridge_type" not in defaulted_parameters:
+            raise RuntimeError(
+                "Expected a constructor default for MegatronEngineConfig.bridge_type"
+            )
+        index = defaulted_parameters.index("bridge_type")
+        constructor.__defaults__ = defaults[:index] + (default,) + defaults[index + 1 :]
+
+    # Structured config readers can read the default without calling __init__.
+    field.default = default
+    config.bridge_type = default
 
 
 def _extend_dataclass(config, manager):

@@ -37,8 +37,8 @@ def _package_fingerprint(root):
     init = source / "__init__.py"
     if hashlib.sha256(init.read_bytes()).hexdigest() != _UPSTREAM_INIT_SHA256:
         raise RuntimeError(f"AReaL package initializer has unexpected content: {init}")
-    # Links in the cached entry point refer to this particular checkout.
-    digest = hashlib.sha256(b"hcu-areal-package-link-v2\0")
+    # Keep the cached entry point tied to this checkout.
+    digest = hashlib.sha256(b"hcu-areal-package-reference-v4\0")
     digest.update(str(Path(root).resolve()).encode("utf-8") + b"\0")
     digest.update(template.read_bytes())
     for path in sorted(source.rglob("*")):
@@ -67,16 +67,16 @@ def areal_package_root(cache_dir=None, *, root=None, env=None):
 
 
 def install_package_init(root=None, *, cache_dir=None, env=None):
-    """Prepare an entry overlay without changing the upstream submodule."""
+    """Cache the HCU entry point and a reference to the upstream source."""
     root = Path(ROOT if root is None else root)
-    source = root / "3rdparty" / "AReaL" / "areal"
+    source_path = str((root / "3rdparty" / "AReaL" / "areal").resolve())
     fingerprint = _package_fingerprint(str(root))
     package_root = areal_package_root(cache_dir, root=root, env=env)
     template = Path(__file__).with_name("patch_init.py")
     replacement = template.read_bytes()
     marker = package_root / ".hcu-areal-source"
     target = package_root / "areal" / "__init__.py"
-    source_link = package_root / "areal" / "_upstream"
+    upstream = package_root / ".hcu-areal-upstream"
 
     def verify():
         if not marker.is_file() or marker.read_text().strip() != fingerprint:
@@ -91,9 +91,12 @@ def install_package_init(root=None, *, cache_dir=None, env=None):
             raise RuntimeError(
                 f"AReaL package cache has unexpected initializer: {target}"
             )
-        if not source_link.is_symlink() or source_link.resolve() != source.resolve():
+        if (
+            not upstream.is_file()
+            or upstream.read_text(encoding="utf-8") != source_path
+        ):
             raise RuntimeError(
-                f"AReaL package cache has unexpected source link: {source_link}"
+                f"AReaL package cache has unexpected upstream path: {upstream}"
             )
 
     if package_root.exists():
@@ -103,12 +106,7 @@ def install_package_init(root=None, *, cache_dir=None, env=None):
     temporary = Path(tempfile.mkdtemp(prefix=".hcu-areal-", dir=package_root.parent))
     try:
         (temporary / "areal").mkdir()
-        # The temporary and final directories have the same depth, so the
-        # relative link remains valid after the atomic rename.
-        relative = os.path.relpath(source, package_root / "areal")
-        (temporary / "areal" / "_upstream").symlink_to(
-            relative, target_is_directory=True
-        )
+        (temporary / upstream.name).write_text(source_path, encoding="utf-8")
         (temporary / "areal" / "__init__.py").write_bytes(replacement)
         (temporary / ".hcu-areal-source").write_text(fingerprint + "\n")
         try:
